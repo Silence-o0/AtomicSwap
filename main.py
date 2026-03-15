@@ -2,6 +2,8 @@ import multiprocessing
 import hashlib
 import time
 import logging
+import secrets
+import threading
 
 
 logging.basicConfig(
@@ -15,87 +17,109 @@ def sha256(data):
     return hashlib.sha256(data.encode()).hexdigest()
 
 
-class HTLC:
-    def __init__(self, sender, receiver, amount, hashlock, timelock):
-        self.sender = sender
-        self.receiver = receiver
-        self.amount = amount
-        self.hashlock = hashlock
-        self.timelock = timelock
-        self.claimed = False
+def make_htlc(manager, sender, receiver, amount, hashlock, timelock):
+    d = manager.dict()
+    d["sender"] = sender
+    d["receiver"] = receiver
+    d["amount"] = amount
+    d["hashlock"] = hashlock
+    d["timelock"] = timelock
+    d["claimed"] = False
+    return d
 
-    def claim(self, secret):
-        if self.claimed:
-            return False
 
-        if sha256(secret) == self.hashlock:
-            self.claimed = True
-            logging.info(f"{self.receiver} claimed {self.amount} from {self.sender}")
-            return True
-
+def htlc_claim(htlc, secret):
+    if htlc["claimed"]:
         return False
-
-    def refund(self):
-        if not self.claimed and time.time() > self.timelock:
-            self.claimed = True
-            logging.info(f"{self.sender} refunded {self.amount}")
-            return True
-
-        return False
+    if sha256(secret) == htlc["hashlock"]:
+        htlc["claimed"] = True
+        logging.info(f"{htlc['receiver']} claimed {htlc['amount']} from {htlc['sender']}")
+        return True
+    return False
 
 
-def alice(htlc_ca, secret, secret_holder):
+def watch_refund(htlc):
+    while not htlc["claimed"]:
+        if time.time() > htlc["timelock"]:
+            if not htlc["claimed"]:
+                htlc["claimed"] = True
+                logging.info(f"{htlc['sender']} refunded {htlc['amount']}")
+            return
+        time.sleep(0.5)
+
+
+def alice(htlc_ca, htlc_ab, secret, revealed_secrets):
     logging.info("Alice started")
 
-    time.sleep(2)
+    refund_thread = threading.Thread(target=watch_refund, args=(htlc_ab,), daemon=True)
+    refund_thread.start()
 
-    if htlc_ca.claim(secret):
-        logging.info("Alice received money from Charlie")
+    time.sleep(1)
 
-    secret_holder["secret"] = secret
-    logging.info("Alice revealed secret")
+    if htlc_claim(htlc_ca, secret):
+        logging.info("Alice claimed from Charlie")
+        revealed_secrets["secret"] = secret
+        logging.info("Alice revealed secret")
+
+    refund_thread.join()
 
 
-def bob(htlc_ab, secret_holder):
+def bob(htlc_ab, htlc_bc, revealed_secrets):
     logging.info("Bob started")
 
-    while secret_holder.get("secret") is None:
-        time.sleep(0.5)
+    refund_thread = threading.Thread(target=watch_refund, args=(htlc_bc,), daemon=True)
+    refund_thread.start()
 
-    secret = secret_holder["secret"]
+    while revealed_secrets.get("secret") is None:
+        if time.time() > htlc_ab["timelock"]:
+            logging.info("Bob timed out waiting for secret")
+            break
+        time.sleep(0.2)
 
-    if htlc_ab.claim(secret):
-        logging.info("Bob received money from Alice")
+    secret = revealed_secrets.get("secret")
+    if secret is not None:
+        if htlc_claim(htlc_ab, secret):
+            logging.info("Bob claimed from Alice")
+
+    refund_thread.join()
 
 
-def charlie(htlc_bc, secret_holder):
+def charlie(htlc_bc, htlc_ca, revealed_secrets):
     logging.info("Charlie started")
 
-    while secret_holder.get("secret") is None:
-        time.sleep(0.5)
+    refund_thread = threading.Thread(target=watch_refund, args=(htlc_ca,), daemon=True)
+    refund_thread.start()
 
-    secret = secret_holder["secret"]
+    while revealed_secrets.get("secret") is None:
+        if time.time() > htlc_bc["timelock"]:
+            logging.info("Charlie timed out waiting for secret")
+            break
+        time.sleep(0.2)
 
-    if htlc_bc.claim(secret):
-        logging.info("Charlie received money from Bob")
+    secret = revealed_secrets.get("secret")
+    if secret is not None:
+        if htlc_claim(htlc_bc, secret):
+            logging.info("Charlie claimed from Bob")
+
+    refund_thread.join()
 
 
 if __name__ == "__main__":
-
     manager = multiprocessing.Manager()
-    secret_holder = manager.dict()
-    secret_holder["secret"] = None
+    revealed_secrets = manager.dict()
+    revealed_secrets["secret"] = None
 
-    secret = "super_secret_value"
+    secret = secrets.token_hex(16)
     hashlock = sha256(secret)
 
-    htlc_ab = HTLC("Alice", "Bob", 10, hashlock, time.time() + 20)
-    htlc_bc = HTLC("Bob", "Charlie", 15, hashlock, time.time() + 15)
-    htlc_ca = HTLC("Charlie", "Alice", 20, hashlock, time.time() + 10)
+    now = time.time()
+    htlc_ab = make_htlc(manager, "Alice", "Bob", 10, hashlock, now + 20)
+    htlc_bc = make_htlc(manager, "Bob", "Charlie", 15, hashlock, now + 15)
+    htlc_ca = make_htlc(manager, "Charlie", "Alice", 20, hashlock, now + 25)
 
-    p1 = multiprocessing.Process(target=alice, args=(htlc_ca, secret, secret_holder))
-    p2 = multiprocessing.Process(target=bob, args=(htlc_ab, secret_holder))
-    p3 = multiprocessing.Process(target=charlie, args=(htlc_bc, secret_holder))
+    p1 = multiprocessing.Process(name="Alice", target=alice, args=(htlc_ca, htlc_ab, secret, revealed_secrets))
+    p2 = multiprocessing.Process(name="Bob", target=bob, args=(htlc_ab, htlc_bc, revealed_secrets))
+    p3 = multiprocessing.Process(name="Charlie", target=charlie, args=(htlc_bc, htlc_ca, revealed_secrets))
 
     p1.start()
     p2.start()
